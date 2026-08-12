@@ -92,6 +92,13 @@ public class Joycon
         Vertical
     }
 
+    public enum StickShape
+    {
+        Circle,
+        Square,
+        N64
+    }
+
     private enum ReceiveError
     {
         None,
@@ -700,9 +707,15 @@ public class Joycon
         SubcommandWithResponse(SubCommandOperation.SetIMUSensitivity, buf);
     }
 
-    private void SetRumble(bool enable)
+    private void SetRumble(bool enable, bool checkResponse = true)
     {
-        SubcommandWithResponse(SubCommandOperation.EnableVibration, [enable ? (byte)0x01 : (byte)0x00]);
+        if (checkResponse)
+        {
+            SubcommandWithResponse(SubCommandOperation.EnableVibration, [enable ? (byte)0x01 : (byte)0x00]);
+            return;
+        }
+
+        Subcommand(SubCommandOperation.EnableVibration, [enable ? (byte)0x01 : (byte)0x00]);
     }
 
     private void IgnoreRumbleInSubcommands()
@@ -925,11 +938,8 @@ public class Joycon
 
             lock (_ctsCommunicationsLock)
             {
-                if (_ctsCommunications != null)
-                {
-                    _ctsCommunications.Dispose();
-                    _ctsCommunications = null;
-                }
+                _ctsCommunications?.Dispose();
+                _ctsCommunications = null;
             }
         }
     }
@@ -1644,7 +1654,7 @@ public class Joycon
 
     private void SendCommands(CancellationToken token)
     {
-        const int SendRumbleIntervalMs = 50;
+        const int SendRumbleIntervalMs = 10;
 
         // the home light stays on for 2625ms, set to less than half in case of packet drop
         const int SendHomeLightIntervalMs = 1250;
@@ -1698,7 +1708,7 @@ public class Joycon
                 // Subcommands send the rumble so no need to call SetRumble
                 if (!subCommandSent)
                 {
-                    SetRumble(true);
+                    SetRumble(true, false);
                 }
 
                 IgnoreRumbleInSubcommands();
@@ -2364,6 +2374,23 @@ public class Joycon
         Log("Ready.");
     }
 
+    private static float GetOctagonRadius(float angle, float cardinalRadius, float diagonalRadius)
+    {
+        float cos = MathF.Abs(MathF.Cos(angle));
+        float sin = MathF.Abs(MathF.Sin(angle));
+
+        float max = MathF.Max(cos, sin);
+        float min = MathF.Min(cos, sin);
+
+        // For a regular octagon: radius = 1/(max + k*min) where k = sqrt(2) - 1
+        float k = (cardinalRadius / diagonalRadius) * (MathF.Sqrt(2) - 1.0f);
+
+        float baseRadius = 1.0f / (max + k * min);
+        float radius = baseRadius * cardinalRadius;
+
+        return radius;
+    }
+
     private void CalculateStickCenter(TwoAxisUShort vals, StickLimitsCalibration cal, float deadzone, float range, float[] antiDeadzone, ref Stick stick)
     {
         float dx = vals.X - cal.XCenter;
@@ -2398,10 +2425,18 @@ public class Joycon
             normalizedX *= normalizedMagnitudeX / magnitude;
             normalizedY *= normalizedMagnitudeY / magnitude;
 
-            if (!Config.SticksSquared || normalizedX == 0f || normalizedY == 0f)
+            if (Config.SticksShape == StickShape.Circle || normalizedX == 0f || normalizedY == 0f)
             {
                 stick.X = normalizedX;
                 stick.Y = normalizedY;
+            }
+            else if (Config.SticksShape == StickShape.N64)
+            {
+                float angle = MathF.Atan2(normalizedX, normalizedY);
+                float radius = GetOctagonRadius(angle, cardinalRadius: 1.0f, diagonalRadius: 1.9f);
+
+                stick.X = normalizedX * radius;
+                stick.Y = normalizedY * radius;
             }
             else
             {
@@ -2441,20 +2476,6 @@ public class Joycon
         }
 
         _rumbles.Enqueue(lowFreq, highFreq, lowAmplitude, highAmplitude);
-    }
-
-    // Run from poll thread
-    private void SendRumble(Span<byte> buf, ReadOnlySpan<byte> data)
-    {
-        buf.Clear();
-
-        buf[0] = 0x10;
-        buf[1] = (byte)(_globalCount & 0x0F);
-        ++_globalCount;
-
-        data[..8].CopyTo(buf[2..]);
-        PrintArray<byte>(buf[..10], DebugType.Rumble, format: "Rumble data sent: {0:S}");
-        Write(buf);
     }
 
     private int Subcommand(SubCommandOperation sc, ReadOnlySpan<byte> bufParameters, bool print = true)
